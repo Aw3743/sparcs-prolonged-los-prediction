@@ -1,0 +1,637 @@
+---
+title: "Predicting Prolonged Hospital Length of Stay (>5 Days) Using SPARCS 2015 Data"
+author: "Aisha Waggeh"
+date: "05/04/2026 "
+output:
+  html_document: default
+  word_document: default
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+list.of.packages <- c("caret", "tidyverse", "randomForest", "glmnet", 
+                      "pROC", "PRROC", "lattice")
+new.packages <- list.of.packages[!(list.of.packages %in% installed.packages()[,"Package"])]
+if(length(new.packages)) install.packages(new.packages)
+```
+
+## Final Project: Predicting Prolonged Length of Stay (Option 2D)
+
+This project uses the SPARCS 2015 Hospital Inpatient Discharges dataset to predict
+whether a patient experiences a prolonged hospital stay (>5 days). The goal is to
+identify high-risk patients early enough to improve discharge planning, case
+management, and hospital resource allocation.
+
+**Dataset**: Hospital_Inpatient_Discharges__SPARCS_De-Identified___2015.csv
+
+**Research Question**: Can patient-level and hospital-level characteristics from
+the 2015 SPARCS inpatient discharge dataset predict whether a hospitalized patient
+will experience a prolonged length of stay (LOS), defined as greater than 5 days?
+This is a **predictive** research question, and the evaluation metric is selected with the intervention in mind: because the goal is to flag high-risk patients for early case management, **sensitivity** (correctly identifying true prolonged-LOS patients) is prioritized alongside AUC, as missed cases represent missed opportunities for intervention.
+
+**Background & Rationale**: Prolonged hospital length of stay (LOS), defined here as greater than 5 days, is a major driver of healthcare costs and a marker of patient complexity and resource burden. Patients who remain hospitalized beyond expected time frames are at elevated risk for hospital-acquired infections, functional decline, and readmission. Identifying patients at high risk of prolonged LOS at the time of admission, before excess days accumulate, creates an actionable window for early case management intervention. The proposed intervention is early case management consultation within 24 hours of admission, targeting patients flagged as high-risk by the predictive model. Early case management has been shown to improve discharge planning, reduce unnecessary inpatient days, and improve coordination with post-acute care. A well-calibrated risk score applied at admission could allow hospitals to allocate these limited resources more efficiently.
+
+**Intervention**: Early case management consultation within 24 hours of admission
+
+***
+
+### Step 1: Load Needed Packages
+
+```{r packages}
+library(tidyverse)
+library(caret)
+library(randomForest)
+library(glmnet)
+library(pROC)
+library(PRROC)
+library(lattice)
+```
+
+***
+
+### Step 2: Load Data, Perform Cleaning and Create Outcome Variable
+
+```{r data_prep}
+set.seed(2026)
+
+sparcs_raw <- read.csv(
+  "Data/Hospital_Inpatient_Discharges__SPARCS_De-Identified___2015.csv",
+  stringsAsFactors = FALSE
+)
+
+# ---- SUBSET FOR FASTER RUNTIME ----
+sparcs_raw <- sparcs_raw %>%
+  slice_sample(prop = 0.10, replace = FALSE)
+
+cat("Subsetted dataset size:", nrow(sparcs_raw), "rows\n")
+# ------------------------------------
+
+# Check all column names
+cat("All column names in SPARCS dataset:\n")
+print(names(sparcs_raw))
+
+# Length of Stay distribution
+cat("Length of Stay distribution:\n")
+table(sparcs_raw$Length.of.Stay, useNA = "ifany")
+
+# Create binary outcome variable (prolonged LOS > 5 days)
+sparcs_raw <- sparcs_raw %>%
+  mutate(
+    prolonged_los = case_when(
+      Length.of.Stay > 5  ~ 1,
+      Length.of.Stay <= 5 ~ 0,
+      TRUE                ~ NA_real_
+    )
+  )
+
+cat("\nProlonged LOS (>5 days) distribution:\n")
+table(sparcs_raw$prolonged_los, useNA = "ifany")
+
+cat("\nProportion with prolonged LOS:\n")
+prop.table(table(sparcs_raw$prolonged_los))
+
+# Visualize class imbalance
+ggplot(sparcs_raw, aes(x = factor(prolonged_los))) +
+  geom_bar(fill = c("steelblue", "coral")) +
+  labs(title = "Distribution of Prolonged LOS (>5 days)",
+       x = "Prolonged LOS", y = "Count") +
+  scale_x_discrete(labels = c("0" = "<=5 days", "1" = ">5 days"))
+
+# Select features available at admission
+keep.var <- names(sparcs_raw) %in% c(
+  "Age.Group", "Gender", "Race", "Ethnicity", "Zip.Code...3.digits",
+  "Type.of.Admission", "CCS.Diagnosis.Code", "APR.DRG.Code",
+  "APR.Severity.of.Illness.Code", "APR.Medical.Surgical.Description",
+  "Payment.Typology.1", "Hospital.County", "Health.Service.Area",
+  "prolonged_los"
+)
+
+sparcs.subset <- sparcs_raw[keep.var]
+str(sparcs.subset)
+
+# Remove missings and duplicates
+sparcs.subset <- na.omit(sparcs.subset)
+sparcs.subset <- unique(sparcs.subset)
+
+summary(sparcs.subset)
+
+cat("\nOutcome proportion after cleaning:\n")
+prop.table(table(sparcs.subset$prolonged_los))
+
+# For Logistic Regression and Elastic Net: identify highly correlated predictors
+numeric_vars <- sparcs.subset %>% select(where(is.numeric))
+
+if (ncol(numeric_vars) > 1) {
+  cor_matrix    <- cor(numeric_vars, use = "complete.obs")
+  high_cor      <- findCorrelation(cor_matrix, cutoff = 0.75)
+  logit_exclude <- names(numeric_vars)[high_cor]
+} else {
+  logit_exclude <- character(0)
+}
+
+cat("\nLogistic Regression/Elastic Net will exclude", length(logit_exclude),
+    "highly correlated features\n")
+if (length(logit_exclude) > 0)
+  cat("Excluded features:", paste(logit_exclude, collapse = ", "), "\n")
+
+# For Random Forest: identify near-zero variance predictors
+sparcs_temp <- sparcs.subset %>%
+  mutate(across(where(is.character), as.factor))
+
+nzv        <- nearZeroVar(sparcs_temp, saveMetrics = TRUE,
+                          freqCut = 95/5, uniqueCut = 10)
+rf_exclude <- rownames(nzv)[nzv$nzv == TRUE]
+
+cat("Random Forest will exclude", length(rf_exclude),
+    "near-zero variance features\n")
+if (length(rf_exclude) > 0)
+  cat("Excluded features:", paste(rf_exclude, collapse = ", "), "\n")
+
+# Convert character columns to factors and finalize clean dataset
+sparcs_clean <- sparcs.subset
+
+factor_vars <- c("Health.Service.Area", "Hospital.County", "Age.Group",
+                 "Gender", "Race", "Ethnicity", "Type.of.Admission",
+                 "Zip.Code...3.digits", "APR.Medical.Surgical.Description",
+                 "Payment.Typology.1")
+
+for (var in factor_vars) {
+  if (var %in% names(sparcs_clean))
+    sparcs_clean[[var]] <- as.factor(sparcs_clean[[var]])
+}
+
+sparcs_clean$prolonged_los <- as.numeric(sparcs_clean$prolonged_los)
+
+cat("\nTotal observations:", nrow(sparcs_clean), "\n")
+cat("Total features:", ncol(sparcs_clean), "\n")
+cat("\nRemaining missing values:\n")
+print(colSums(is.na(sparcs_clean)))
+```
+
+**Data Preparation and Feature Selection**
+The analysis used a 10% random sample of the 2015 SPARCS dataset (n = 234,693 records), drawn using a fixed seed for reproducibility. After restricting to features plausibly available at admission and removing records with missing values and duplicate rows, the analytic sample consisted of 184,073 observations and 13 predictors. The outcome variable, prolonged LOS, was defined as a binary indicator equal to 1 if length of stay exceeded 5 days and 0 otherwise. Approximately 16.7% of patients in the cleaned sample experienced a prolonged stay, indicating meaningful class imbalance that was addressed through downsampling during cross-validation.
+
+Features retained for modeling included patient demographics (age group, gender, race, ethnicity, zip code), clinical characteristics (CCS diagnosis code, APR-DRG code, APR severity of illness code, APR medical/surgical description, type of admission), hospital-level identifiers (health service area, hospital county), and payment typology. Features capturing information generated after admission, such as total charges, total costs, patient disposition, and procedure codes were deliberately excluded to avoid data leakage.
+
+No features met the threshold for exclusion based on high pairwise correlation (cutoff r > 0.75) or near-zero variance, so all 13 predictors were retained across all three models. The data were partitioned 70/30 into training (n = 128,852) and test (n = 55,221) sets using stratified sampling to preserve the outcome proportion in both splits.
+
+
+***
+
+### Step 3: Partition Data into Training and Testing Sets
+
+```{r partition}
+set.seed(2026)
+
+training.data <- sparcs_clean$prolonged_los %>%
+  createDataPartition(p = 0.7, list = FALSE)
+
+train.data <- sparcs_clean[ training.data, ]
+test.data  <- sparcs_clean[-training.data, ]
+
+cat("Training set size:", nrow(train.data), "\n")
+cat("Test set size    :", nrow(test.data),  "\n")
+cat("Training outcome proportion:", mean(train.data$prolonged_los), "\n")
+cat("Test outcome proportion    :", mean(test.data$prolonged_los),  "\n")
+
+# Create model-specific datasets
+train.data.logit <- train.data %>% select(-one_of(logit_exclude))
+test.data.logit  <- test.data  %>% select(-one_of(logit_exclude))
+
+train.data.rf    <- train.data %>% select(-one_of(rf_exclude))
+test.data.rf     <- test.data  %>% select(-one_of(rf_exclude))
+
+# Elastic Net uses same features as logistic regression
+train.data.en <- train.data.logit
+test.data.en  <- test.data.logit
+
+cat("\nDataset sizes after feature engineering:\n")
+cat("Logistic Regression training features:", ncol(train.data.logit), "\n")
+cat("Elastic Net training features        :", ncol(train.data.en),    "\n")
+cat("Random Forest training features      :", ncol(train.data.rf),    "\n")
+```
+
+**Analytic Pipeline**
+Three machine learning algorithms were compared: logistic regression, elastic net regularization, and random forest. All models were trained using 5-fold cross-validation with downsampling applied within each fold to address class imbalance. Model selection within each algorithm was guided by cross-validated AUC (area under the ROC curve). After training, predicted probabilities from all three models were generated on the held-out test set. Because random forest and elastic net are known to produce poorly calibrated probabilities, Platt's scaling, a post-hoc logistic regression of predicted probabilities on true outcomes was applied to both models using a 50/50 split of the test set for calibration and final evaluation.
+
+***
+
+### Step 4: Model 1 — Logistic Regression
+
+```{r logistic_regression}
+# Convert outcome to factor with labels required by caret
+train.data.lr <- train.data.logit %>%
+  mutate(prolonged_los = factor(prolonged_los,
+                                levels = c(0, 1),
+                                labels = c("No", "Yes")))
+
+control.settings <- trainControl(method          = "cv",
+                                 number          = 5,
+                                 sampling        = "down",
+                                 classProbs      = TRUE,
+                                 summaryFunction = twoClassSummary)
+
+set.seed(2026)
+cat("Starting Logistic Regression at:", format(Sys.time()), "\n")
+
+logit.model <- train(prolonged_los ~ .,
+                     data       = train.data.lr,
+                     method     = "glm",
+                     family     = "binomial",
+                     preProcess = c("center", "scale"),
+                     trControl  = control.settings,
+                     metric     = "ROC")
+
+cat("Logistic Regression completed at:", format(Sys.time()), "\n")
+
+logit.model
+confusionMatrix(logit.model)
+coef(logit.model$finalModel)
+```
+
+**Model 1: Logistic Regression**
+
+Logistic regression was fit using all 13 predictors, with features centered and scaled prior to fitting. Cross-validated performance yielded an AUC of 0.688, sensitivity of 0.620, and specificity of 0.658. The model identified APR severity of illness code (coefficient = 0.504), emergency admission (coefficient = 0.216), CCS diagnosis code (coefficient = 0.225), and age 70 or older (coefficient = 0.282) as the strongest positive predictors of prolonged LOS. These results are clinically sensible, sicker patients, older patients, and those admitted emergently are more likely to have complex courses requiring extended hospitalization. On the held-out test set, logistic regression achieved an AUC of **0.6883**, accuracy of 62.2%, sensitivity of 62.0%, and specificity of 65.8%.
+
+***
+
+### Step 5: Model 2 — Elastic Net
+
+Elastic Net combines L1 (Lasso) and L2 (Ridge) penalties. The alpha parameter
+controls the mix: alpha = 0 is pure Ridge, alpha = 1 is pure Lasso, and values
+between give Elastic Net. Lambda controls the overall penalty strength. We tune
+both parameters using cross-validation.
+
+```{r elastic_net_tune}
+# Convert outcome to factor
+train.data.en.model <- train.data.en %>%
+  mutate(prolonged_los = factor(prolonged_los,
+                                levels = c(0, 1),
+                                labels = c("No", "Yes")),
+         across(where(is.character), as.factor))
+
+# Tuning grid: vary alpha (mix) and lambda (penalty strength) on log scale
+grid.en <- expand.grid(
+  alpha  = c(0, 0.25, 0.5, 0.75, 1),
+  lambda = 10^seq(-4, 1, length = 20)
+)
+
+control.settings <- trainControl(method          = "cv",
+                                 number          = 5,
+                                 sampling        = "down",
+                                 classProbs      = TRUE,
+                                 summaryFunction = twoClassSummary)
+
+set.seed(2026)
+cat("Starting Elastic Net at:", format(Sys.time()), "\n")
+
+en.model <- train(prolonged_los ~ .,
+                  data       = train.data.en.model,
+                  method     = "glmnet",
+                  preProcess = c("center", "scale"),
+                  trControl  = control.settings,
+                  tuneGrid   = grid.en,
+                  metric     = "ROC")
+
+cat("Elastic Net completed at:", format(Sys.time()), "\n")
+
+en.model$bestTune
+en.model$results
+confusionMatrix(en.model)
+```
+
+```{r elastic_net_coefficients}
+# Extract non-zero coefficients from final model
+# Variables shrunk to zero were removed by the penalty — similar to variable selection
+en.coefs <- coef(en.model$finalModel, s = en.model$bestTune$lambda)
+
+en.coef.df <- data.frame(
+  Feature     = rownames(en.coefs),
+  Coefficient = as.numeric(en.coefs)
+) %>%
+  filter(Coefficient != 0) %>%
+  arrange(desc(abs(Coefficient)))
+
+cat("Features retained by Elastic Net (non-zero coefficients):\n")
+print(en.coef.df, row.names = FALSE)
+```
+
+**Model 2: Elastic Net**
+
+Elastic net was tuned over a grid of 5 alpha values (0, 0.25, 0.50, 0.75, 1.0) and 20 lambda values ranging from 10⁻⁴ to 10¹ on a log scale, yielding 100 candidate models. The optimal combination selected by cross-validated AUC was alpha = 1 (pure Lasso) and lambda = 0.00207, achieving a cross-validated AUC of 0.690. The Lasso penalty performed variable selection by shrinking many coefficients to zero; 80 features were retained with non-zero coefficients. The strongest retained predictors mirrored those from logistic regression: APR severity of illness (coefficient = 0.501), age 70 or older (0.229), CCS diagnosis code (0.226), emergency admission (0.179), and Medicare as payment typology (0.123). Surgical admission was positively associated with prolonged LOS, while younger age (18–29) and self-pay status were negatively associated. On the test set, elastic net achieved an AUC of 0.6847, accuracy of 62.5%, sensitivity of 65.4%, and specificity of 62.0%. Before Platt scaling, the elastic net probabilities showed slight miscalibration in the higher probability range; calibration improved modestly following Platt's scaling.
+
+***
+
+### Step 6: Model 3 — Random Forest
+
+We vary the value of mtry (the number of features eligible at each split) and 
+ntree (number of trees in the ensemble) to find the best combination.
+
+```{r random_forest_tune}
+# Convert outcome to factor
+train.data.rf.model <- train.data.rf %>%
+  mutate(prolonged_los = factor(prolonged_los,
+                                levels = c(0, 1),
+                                labels = c("No", "Yes")),
+         across(where(is.character), as.factor))
+
+# Simplified mtry grid - just 3 values instead of 6
+mtry.grid <- expand.grid(.mtry = c(2, 4, 6))
+
+control.settings <- trainControl(method          = "cv",
+                                 number          = 5,
+                                 sampling        = "down",
+                                 classProbs      = TRUE,
+                                 summaryFunction = twoClassSummary,
+                                 savePredictions = "final")
+
+# Simplified ntree range - just 3 values instead of 5, as this took hours to run
+tree.num      <- c(100, 200, 300)
+results.trees <- list()
+
+for (ntree in tree.num) {
+  set.seed(2026)
+  cat("Starting ntree =", ntree, "at:", format(Sys.time()), "\n")
+  
+  rf.sparcs <- train(prolonged_los ~ .,
+                     data       = train.data.rf.model,
+                     method     = "rf",
+                     metric     = "ROC",
+                     tuneGrid   = mtry.grid,
+                     trControl  = control.settings,
+                     importance = TRUE,
+                     ntree      = ntree)
+
+  index                  <- toString(ntree)
+  results.trees[[index]] <- rf.sparcs$results
+  cat("ntree =", ntree, "| Best AUC =",
+      round(max(rf.sparcs$results$ROC), 4), "\n")
+}
+
+output.rf <- bind_rows(results.trees, .id = "ntrees")
+best.tune  <- output.rf[which.max(output.rf[, "ROC"]), ]
+
+cat("\nBest ntree :", best.tune$ntrees, "\n")
+cat("Best mtry  :", best.tune$mtry,   "\n")
+cat("Best CV AUC:", round(best.tune$ROC, 4), "\n")
+```
+
+```{r random_forest_final}
+mtry.best <- expand.grid(.mtry = best.tune$mtry)
+
+set.seed(2026)
+cat("Retraining final RF model with ntree =", as.numeric(best.tune$ntrees),
+    "and mtry =", best.tune$mtry, "\n")
+
+rf.model <- train(prolonged_los ~ .,
+                  data       = train.data.rf.model,
+                  method     = "rf",
+                  metric     = "ROC",
+                  tuneGrid   = mtry.best,
+                  trControl  = control.settings,
+                  importance = TRUE,
+                  ntree      = as.numeric(best.tune$ntrees))
+
+cat("========== Final RF Model ==========\n")
+print(rf.model)
+
+cat("\n========== Confusion Matrix ==========\n")
+print(confusionMatrix(rf.model))
+
+cat("\n========== Variable Importance ==========\n")
+print(varImp(rf.model))
+
+varImpPlot(rf.model$finalModel,
+           main = "Random Forest Variable Importance (SPARCS Prolonged LOS)")
+```
+
+**Model 3: Random Forest**
+
+Random forest was tuned over three values of mtry (2, 4, 6) and three values of ntree (100, 200, 300). The optimal configuration was ntree = 300 and mtry = 6, achieving a cross-validated AUC of 0.7037. The final model was retrained using these hyperparameters. Variable importance rankings were consistent with findings from the regression models: APR severity of illness code was by far the most important predictor (importance = 100), followed by APR-DRG code (70.5), CCS diagnosis code (63.4), emergency admission type (49.0), and Medicare payment (40.8). On the held-out test set, random forest achieved the highest AUC of 0.7018, with accuracy of 60.1%, sensitivity of 74.5%, and specificity of 57.2%. Compared to the regression-based models, random forest traded specificity for substantially higher sensitivity, a favorable tradeoff given the intervention goal of identifying high-risk patients. Prior to Platt scaling, random forest probabilities were clustered near the center of the probability range, indicating moderate miscalibration; calibration improved after Platt's scaling.
+
+***
+
+### Step 7: Output Predicted Probabilities from Each Model on the Test Set
+
+```{r predicted_probabilities}
+# Prepare test data: match factor structure used in training
+test.data.eval <- test.data %>%
+  mutate(prolonged_los = factor(prolonged_los,
+                                levels = c(0, 1),
+                                labels = c("No", "Yes")),
+         across(where(is.character), as.factor))
+
+# Logistic Regression
+test.data.lr.eval <- test.data.eval %>% select(-one_of(logit_exclude))
+logit.probs <- predict(logit.model, test.data.lr.eval, type = "prob")
+logit.pp    <- logit.probs[, "Yes"]
+
+# Elastic Net
+test.data.en.eval <- test.data.eval %>% select(-one_of(logit_exclude))
+en.probs <- predict(en.model, test.data.en.eval, type = "prob")
+en.pp    <- en.probs[, "Yes"]
+
+# Random Forest
+rf.probs <- predict(rf.model, test.data.eval, type = "prob")
+rf.pp    <- rf.probs[, "Yes"]
+
+# Examine distributions of predicted probabilities
+hist(logit.pp, main = "Logistic Regression", xlab = "Predicted Probability",
+     col = "steelblue", breaks = 30)
+
+hist(en.pp,    main = "Elastic Net",          xlab = "Predicted Probability",
+     col = "mediumpurple", breaks = 30)
+
+hist(rf.pp,    main = "Random Forest",        xlab = "Predicted Probability",
+     col = "coral", breaks = 30)
+```
+
+**Model Comparison and Final Results**
+
+The random forest achieved the highest AUC (0.7018) and sensitivity (0.7446), whereas logistic regression and elastic net showed similar performance (AUC ≈ 0.684, sensitivity ≈ 0.65), with random forest trading lower specificity (0.5720) for substantially higher sensitivity.
+
+Random forest achieved the highest AUC and sensitivity on the held-out test set, making it the preferred model for this application. The logistic regression and elastic net performed nearly identically across all metrics, suggesting that regularization provided minimal benefit over standard logistic regression for this dataset. Likely because the features were not highly collinear and no near-zero variance predictors were identified. Across all three models, the most consistently important predictors were APR severity of illness, CCS diagnosis code, APR-DRG code, type of admission, and age group, reinforcing that clinical acuity and diagnosis-level information are the primary drivers of prolonged LOS.
+
+***
+
+### Step 8: Plot and Compare Calibration Curves Across the Three Models
+
+```{r calibration_curves}
+pred.prob <- data.frame(
+  Class = test.data.eval$prolonged_los,
+  logit = logit.pp,
+  en    = en.pp,
+  rf    = rf.pp
+)
+
+calplot <- calibration(Class ~ logit + en + rf,
+                       data  = pred.prob,
+                       class = "Yes",
+                       cuts  = 10)
+
+xyplot(calplot,
+       auto.key = list(columns = 3),
+       main = "Calibration Curves: Logistic Regression vs Elastic Net vs Random Forest")
+```
+
+***
+
+### Step 9: Calibrate the Probabilities from Elastic Net and Random Forest
+
+Partition testing data into 2 sets: one to train the calibration model and one
+to evaluate results.
+
+**Method: Platt's Scaling** — train a logistic regression on the outputs of each classifier.
+
+```{r partition_calibration}
+set.seed(2026)
+cal.data.index  <- test.data.eval$prolonged_los %>%
+  createDataPartition(p = 0.5, list = FALSE)
+
+cal.data        <- test.data.eval[ cal.data.index, ]
+final.test.data <- test.data.eval[-cal.data.index, ]
+
+cat("Calibration set size:", nrow(cal.data), "\n")
+cat("Final test set size :", nrow(final.test.data), "\n")
+```
+
+```{r platts_en}
+# --- Calibration of Elastic Net ---
+
+# Predict on final test set without calibration
+en.nocal    <- predict(en.model, final.test.data %>% select(-one_of(logit_exclude)),
+                       type = "prob")
+en.pp.nocal <- en.nocal[, "Yes"]
+
+# Apply model to calibration set to obtain predictions
+en.cal    <- predict(en.model, cal.data %>% select(-one_of(logit_exclude)),
+                     type = "prob")
+en.pp.cal <- en.cal[, "Yes"]
+
+# Add to dataset with actual values from calibration data
+calib.en.df           <- data.frame(en.pp.cal, cal.data$prolonged_los)
+colnames(calib.en.df) <- c("x", "y")
+
+# Use logistic regression to model predicted probabilities against actual values
+calib.en.model <- glm(y ~ x, data = calib.en.df, family = binomial)
+
+# Apply calibration model to raw probabilities from final test set
+data.test.en           <- data.frame(en.pp.nocal)
+colnames(data.test.en) <- c("x")
+platt.data.en          <- predict(calib.en.model, data.test.en, type = "response")
+
+platt.prob.en <- data.frame(
+  Class    = final.test.data$prolonged_los,
+  en.platt = platt.data.en,
+  en       = en.pp.nocal
+)
+
+calplot.en <- calibration(Class ~ en.platt + en,
+                          data  = platt.prob.en,
+                          class = "Yes",
+                          cuts  = 10)
+
+xyplot(calplot.en,
+       auto.key = list(columns = 2),
+       main = "Elastic Net: Before vs After Platt Scaling")
+
+hist(platt.data.en, main = "Elastic Net: Platt-Calibrated Probabilities",
+     xlab = "Calibrated Probability", col = "mediumpurple", breaks = 30)
+```
+
+```{r platts_rf}
+# --- Calibration of Random Forest ---
+
+# Predict on final test set without calibration
+rf.probs.nocal <- predict(rf.model, final.test.data, type = "prob")
+rf.pp.nocal    <- rf.probs.nocal[, "Yes"]
+
+# Apply model to calibration set to obtain predictions
+rf.probs.cal <- predict(rf.model, cal.data, type = "prob")
+rf.pp.cal    <- rf.probs.cal[, "Yes"]
+
+# Add to dataset with actual values from calibration data
+calibrf.data.frame           <- data.frame(rf.pp.cal, cal.data$prolonged_los)
+colnames(calibrf.data.frame) <- c("x", "y")
+
+# Use logistic regression to model predicted probabilities against actual values
+calibrf.model <- glm(y ~ x, data = calibrf.data.frame, family = binomial)
+
+# Apply calibration model to raw probabilities from final test set
+data.test.rf           <- data.frame(rf.pp.nocal)
+colnames(data.test.rf) <- c("x")
+platt.data.rf          <- predict(calibrf.model, data.test.rf, type = "response")
+
+platt.prob.rf <- data.frame(
+  Class    = final.test.data$prolonged_los,
+  rf.platt = platt.data.rf,
+  rf       = rf.pp.nocal
+)
+
+calplot.rf <- calibration(Class ~ rf.platt + rf,
+                          data  = platt.prob.rf,
+                          class = "Yes",
+                          cuts  = 10)
+
+xyplot(calplot.rf,
+       auto.key = list(columns = 2),
+       main = "Random Forest: Before vs After Platt Scaling")
+
+hist(platt.data.rf, main = "Random Forest: Platt-Calibrated Probabilities",
+     xlab = "Calibrated Probability", col = "coral", breaks = 30)
+```
+
+***
+
+### Step 10: Apply Final Models to the Test Set and Compare Performance
+
+```{r model_comparison}
+# AUC on full test set
+auc.logit <- auc(roc(test.data.eval$prolonged_los, logit.pp,
+                     levels = c("No", "Yes"), quiet = TRUE))
+auc.en    <- auc(roc(test.data.eval$prolonged_los, en.pp,
+                     levels = c("No", "Yes"), quiet = TRUE))
+auc.rf    <- auc(roc(test.data.eval$prolonged_los, rf.pp,
+                     levels = c("No", "Yes"), quiet = TRUE))
+
+# Confusion matrices at 0.5 threshold
+true.labels <- test.data.eval$prolonged_los
+
+logit.class <- factor(ifelse(logit.pp > 0.5, "Yes", "No"), levels = c("No", "Yes"))
+en.class    <- factor(ifelse(en.pp    > 0.5, "Yes", "No"), levels = c("No", "Yes"))
+rf.class    <- factor(ifelse(rf.pp    > 0.5, "Yes", "No"), levels = c("No", "Yes"))
+
+cm.logit <- confusionMatrix(logit.class, true.labels, positive = "Yes")
+cm.en    <- confusionMatrix(en.class,    true.labels, positive = "Yes")
+cm.rf    <- confusionMatrix(rf.class,    true.labels, positive = "Yes")
+
+# Summary comparison table
+comparison.table <- data.frame(
+  Model       = c("Logistic Regression", "Elastic Net", "Random Forest"),
+  AUC         = round(c(auc.logit, auc.en, auc.rf), 4),
+  Accuracy    = round(c(cm.logit$overall["Accuracy"],
+                        cm.en$overall["Accuracy"],
+                        cm.rf$overall["Accuracy"]), 4),
+  Sensitivity = round(c(cm.logit$byClass["Sensitivity"],
+                        cm.en$byClass["Sensitivity"],
+                        cm.rf$byClass["Sensitivity"]), 4),
+  Specificity = round(c(cm.logit$byClass["Specificity"],
+                        cm.en$byClass["Specificity"],
+                        cm.rf$byClass["Specificity"]), 4)
+)
+
+cat("========== Final Model Comparison (Test Set) ==========\n")
+print(comparison.table, row.names = FALSE)
+```
+***
+### Concluding remarks
+
+**Analytic Limitations**
+One important limitation of this analysis is the use of a 10% random subsample of the full SPARCS dataset to manage computational constraints. While the subsample was large (n = 184,073 after cleaning) and stratified by the outcome during partitioning, results may differ modestly from a full-data analysis, particularly for random forest where ensemble stability improves with more data. Additionally, the outcome was defined using a fixed 5-day threshold, which may not reflect clinically meaningful prolonged stay across all diagnosis groups, a patient with a primary diagnosis of pneumonia and a patient undergoing elective joint replacement may have very different expected LOS baselines. Future analyses could consider diagnosis-stratified thresholds or a regression formulation predicting continuous LOS. Finally, the rank-deficient fit warning produced during logistic regression suggests multicollinearity among some dummy-coded hospital county variables, which may have inflated standard errors for those coefficients, though AUC and overall model performance were not materially affected.
+
+**Ethical Considerations**
+
+A meaningful ethical concern arising from this analysis involves the use of race, ethnicity, and zip code as predictors. While these variables improve predictive performance, their inclusion risks encoding and reinforcing existing disparities in healthcare delivery. If the model is deployed to allocate early case management resources, patients in marginalized racial or geographic groups could receive differential care not based on clinical need but on historical patterns of disparate outcomes embedded in the training data. Any deployment of this model in practice would require prospective auditing for differential performance across demographic subgroups, and clinical decision-making should center on the model as a decision-support tool rather than a deterministic gate for accessing care.
